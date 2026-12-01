@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -45,7 +46,7 @@ func (h *Host) watchIPNBus(ctx context.Context, lc *local.Client, generation uin
 }
 
 func (h *Host) watchIPNBusSession(ctx context.Context, lc *local.Client, generation uint64) error {
-	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyInitialNetMap|ipn.NotifyInitialHealthState|ipn.NotifyPeerChanges)
+	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyInitialStatus|ipn.NotifyInitialHealthState|ipn.NotifyPeerChanges)
 	if err != nil {
 		return err
 	}
@@ -112,13 +113,16 @@ func (h *Host) watchIPNBusSession(ctx context.Context, lc *local.Client, generat
 		prefsChanged := n.Prefs != nil && n.Prefs.Valid()
 		browseURLChanged := n.BrowseToURL != nil
 		healthChanged := n.Health != nil
-		netMapChanged := n.NetMap != nil || n.SelfChange != nil
+		// The IPN bus no longer carries network maps. The initial status marks
+		// the start of a session and self changes mark later routing changes,
+		// so both refresh the cached snapshot the same way peer changes do.
+		netMapChanged := n.InitialStatus != nil || n.SelfChange != nil
 		peersChanged := n.PeersChanged != nil || n.PeersRemoved != nil
 		changed := stateChanged || prefsChanged || browseURLChanged || netMapChanged || peersChanged || healthChanged
-		currentMap := n.NetMap
-		if currentMap == nil && (n.SelfChange != nil || peersChanged) {
-			// Runtime netmaps are only sent on Windows. Refresh a full snapshot
-			// for both DNS routing and the proxy's authoritative route policy.
+		var currentMap *netmap.NetworkMap
+		if netMapChanged || peersChanged {
+			// Refresh a full snapshot for both DNS routing and the proxy's
+			// authoritative route policy.
 			mapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			currentMap, err = currentNetworkMap(mapCtx, lc)
 			cancel()
@@ -176,9 +180,9 @@ func (h *Host) watchIPNBusSession(ctx context.Context, lc *local.Client, generat
 					h.lastSplitDNSDomains = configuredSplitDNSDomains(&currentMap.DNS)
 				}
 			} else if n.SessionID != "" || (stateChanged && (*n.State == ipn.NoState || *n.State == ipn.NeedsLogin)) {
-				// An initial snapshot without a netmap replaces any old routes.
-				// Profile changes and logout also clear the backend's netmap,
-				// but a nil NetMap is omitted from the notification stream.
+				// A session that starts without a netmap replaces any old
+				// routes. Profile changes and logout also clear the backend's
+				// netmap without sending a separate notification.
 				h.lastSplitDNSDomains = nil
 				h.lastNetMap = nil
 			}
@@ -189,20 +193,66 @@ func (h *Host) watchIPNBusSession(ctx context.Context, lc *local.Client, generat
 	}
 }
 
-// currentNetworkMap reads the authoritative snapshot that Tailscale provides
-// when a watcher subscribes. Unlike runtime NetMap notifications, this snapshot
-// is available on every platform and includes the full peer routing policy.
+// currentNetworkMap builds the routing snapshot the host caches for DNS and
+// proxy policy. Tailscale no longer publishes the network map on the IPN bus,
+// so the snapshot is assembled from the LocalAPI status and DNS configuration,
+// which are available on every platform and carry the full peer routing policy.
+// A nil map means the backend has not received one yet (for example while
+// logged out), which keeps DNS routes from being cleared by an unknown state.
 func currentNetworkMap(ctx context.Context, lc *local.Client) (*netmap.NetworkMap, error) {
-	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialNetMap)
+	st, err := lc.Status(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer watcher.Close()
-	n, err := watcher.Next()
+	// The backend reports a self status even without a netmap; InNetworkMap is
+	// only set once one has been received.
+	if st.Self == nil || !st.Self.InNetworkMap {
+		return nil, nil
+	}
+	config, err := lc.DNSConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return n.NetMap, nil
+	nm := &netmap.NetworkMap{DNS: *config, SelfNode: nodeViewFromPeerStatus(st.Self)}
+	for _, peerKey := range st.Peers() {
+		peer := st.Peer[peerKey]
+		node := nodeViewFromPeerStatus(peer)
+		if peer.ExitNode {
+			// The status omits the exit peer's hostinfo, capability version and
+			// WireGuard-only resolvers, which decide how its DNS is reached.
+			full, err := lc.PeerByID(ctx, peer.NodeID)
+			if err != nil {
+				return nil, err
+			}
+			node = full.View()
+		}
+		nm.Peers = append(nm.Peers, node)
+	}
+	return nm, nil
+}
+
+// nodeViewFromPeerStatus rebuilds the node fields the host reads from a status
+// entry: its identity, MagicDNS name, tailnet addresses and route policy.
+func nodeViewFromPeerStatus(ps *ipnstate.PeerStatus) tailcfg.NodeView {
+	addrs := make([]netip.Prefix, 0, len(ps.TailscaleIPs))
+	for _, addr := range ps.TailscaleIPs {
+		addrs = append(addrs, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	node := &tailcfg.Node{
+		ID:        ps.NodeID,
+		StableID:  ps.ID,
+		Key:       ps.PublicKey,
+		Name:      ps.DNSName,
+		User:      ps.UserID,
+		Addresses: addrs,
+	}
+	if ps.AllowedIPs != nil {
+		node.AllowedIPs = ps.AllowedIPs.AsSlice()
+	}
+	if ps.PrimaryRoutes != nil {
+		node.PrimaryRoutes = ps.PrimaryRoutes.AsSlice()
+	}
+	return node.View()
 }
 
 func prefsViewFromIPN(p ipn.PrefsView) *PrefsView {

@@ -21,7 +21,8 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsconst"
 	"tailscale.com/types/dnstype"
-	"tailscale.com/types/netmap"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 )
 
 func TestBuildStatusUpdateUsesAuthURLFallback(t *testing.T) {
@@ -127,23 +128,12 @@ func TestWatchIPNBusPublishesSplitDNSChanges(t *testing.T) {
 	notifications := make(chan ipn.Notify)
 	var dnsConfig atomic.Pointer[tailcfg.DNSConfig]
 	var dnsUnavailable atomic.Bool
+	var hasNetMap atomic.Bool
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/localapi/v0/watch-ipn-bus":
 			mask, err := strconv.ParseUint(r.URL.Query().Get("mask"), 10, 64)
-			if err == nil && ipn.NotifyWatchOpt(mask) == ipn.NotifyInitialNetMap {
-				if dnsUnavailable.Load() {
-					http.Error(w, "network map unavailable", http.StatusServiceUnavailable)
-					return
-				}
-				var nm *netmap.NetworkMap
-				if config := dnsConfig.Load(); config != nil {
-					nm = &netmap.NetworkMap{DNS: *config}
-				}
-				json.NewEncoder(w).Encode(ipn.Notify{NetMap: nm})
-				return
-			}
 			if err != nil || ipn.NotifyWatchOpt(mask)&ipn.NotifyPeerChanges == 0 {
 				t.Error("watcher must subscribe to peer changes")
 			}
@@ -161,7 +151,26 @@ func TestWatchIPNBusPublishesSplitDNSChanges(t *testing.T) {
 				}
 			}
 		case "/localapi/v0/status":
-			json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "Running"})
+			st := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{HostName: "client"}}
+			if hasNetMap.Load() {
+				st.Self = &ipnstate.PeerStatus{
+					InNetworkMap: true,
+					ID:           "self",
+					DNSName:      "client.test.ts.net.",
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+				}
+			}
+			json.NewEncoder(w).Encode(st)
+		case "/localapi/v0/dns-config":
+			if dnsUnavailable.Load() {
+				http.Error(w, "network map unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			config := dnsConfig.Load()
+			if config == nil {
+				config = new(tailcfg.DNSConfig)
+			}
+			json.NewEncoder(w).Encode(config)
 		default:
 			http.NotFound(w, r)
 		}
@@ -206,45 +215,50 @@ func TestWatchIPNBusPublishesSplitDNSChanges(t *testing.T) {
 	}
 	prefs := (&ipn.Prefs{CorpDNS: true}).View()
 	// Login can complete after an initial snapshot with no netmap.
-	update(ipn.Notify{SessionID: "initial", Prefs: &prefs, State: new(ipn.NeedsLogin)}, nil)
+	update(ipn.Notify{SessionID: "initial", Prefs: &prefs, State: new(ipn.NeedsLogin), InitialStatus: &ipnstate.Status{BackendState: "NeedsLogin", Self: &ipnstate.PeerStatus{HostName: "client"}}}, nil)
+	// The netmap now arrives over the LocalAPI, so DNS-only changes reach the
+	// watcher as self changes and are refreshed from the status and DNS config.
+	hasNetMap.Store(true)
 	dnsConfig.Store(&tailcfg.DNSConfig{
 		Routes: map[string][]*dnstype.Resolver{"login.example.com": nil},
 	})
 	update(ipn.Notify{SelfChange: &tailcfg.Node{}}, []string{"login.example.com"})
-	// Initial snapshots and Windows still supply a complete netmap.
-	update(ipn.Notify{Prefs: &prefs, NetMap: &netmap.NetworkMap{DNS: tailcfg.DNSConfig{
+	dnsConfig.Store(&tailcfg.DNSConfig{
 		Routes: map[string][]*dnstype.Resolver{"internal.example.com": {{Addr: "192.168.1.53"}}},
-	}}}, []string{"internal.example.com"})
-	update(ipn.Notify{NetMap: &netmap.NetworkMap{DNS: tailcfg.DNSConfig{
+	})
+	update(ipn.Notify{SelfChange: &tailcfg.Node{}}, []string{"internal.example.com"})
+	// Peer changes refresh the same snapshot.
+	dnsConfig.Store(&tailcfg.DNSConfig{
 		Routes: map[string][]*dnstype.Resolver{"new.example.com": nil},
-	}}}, []string{"new.example.com"})
-	// macOS/Linux announce DNS-only updates with SelfChange.
+	})
+	update(ipn.Notify{PeersChanged: []*tailcfg.Node{{ID: 1}}}, []string{"new.example.com"})
 	dnsConfig.Store(&tailcfg.DNSConfig{
 		Routes: map[string][]*dnstype.Resolver{"replacement.example.com": nil},
 	})
-	update(ipn.Notify{SelfChange: &tailcfg.Node{}}, []string{"replacement.example.com"})
-	update(ipn.Notify{PeersChanged: []*tailcfg.Node{{ID: 1}}}, []string{"replacement.example.com"})
 	update(ipn.Notify{PeersRemoved: []tailcfg.NodeID{1}}, []string{"replacement.example.com"})
 	disabled := (&ipn.Prefs{CorpDNS: false}).View()
 	update(ipn.Notify{Prefs: &disabled}, nil)
 	update(ipn.Notify{Prefs: &prefs}, []string{"replacement.example.com"})
 	dnsConfig.Store(&tailcfg.DNSConfig{})
 	update(ipn.Notify{SelfChange: &tailcfg.Node{}}, nil)
-	update(ipn.Notify{NetMap: &netmap.NetworkMap{}}, nil)
 	for _, state := range []ipn.State{ipn.NoState, ipn.NeedsLogin} {
-		update(ipn.Notify{NetMap: &netmap.NetworkMap{DNS: tailcfg.DNSConfig{
+		dnsConfig.Store(&tailcfg.DNSConfig{
 			Routes: map[string][]*dnstype.Resolver{"old-profile.example.com": nil},
-		}}}, []string{"old-profile.example.com"})
+		})
+		update(ipn.Notify{SelfChange: &tailcfg.Node{}}, []string{"old-profile.example.com"})
 		update(ipn.Notify{State: &state}, nil)
 	}
-	update(ipn.Notify{NetMap: &netmap.NetworkMap{DNS: tailcfg.DNSConfig{
+	dnsConfig.Store(&tailcfg.DNSConfig{
 		Routes: map[string][]*dnstype.Resolver{"old-profile.example.com": nil},
-	}}}, []string{"old-profile.example.com"})
+	})
+	update(ipn.Notify{SelfChange: &tailcfg.Node{}}, []string{"old-profile.example.com"})
 	// A reconnect during a profile transition can start with no netmap even
 	// when the state is Starting rather than NeedsLogin.
-	update(ipn.Notify{SessionID: "reconnected", State: new(ipn.Starting)}, nil)
+	hasNetMap.Store(false)
+	update(ipn.Notify{SessionID: "reconnected", State: new(ipn.Starting), InitialStatus: &ipnstate.Status{BackendState: "Starting"}}, nil)
 	// A failed fetch must restart the watcher so its next initial snapshot
 	// recovers the configuration without waiting for another DNS change.
+	hasNetMap.Store(true)
 	dnsUnavailable.Store(true)
 	select {
 	case notifications <- ipn.Notify{SelfChange: &tailcfg.Node{}}:
@@ -259,6 +273,136 @@ func TestWatchIPNBusPublishesSplitDNSChanges(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("watcher did not restart after a failed DNS fetch")
 	}
+}
+
+// The IPN bus no longer carries a netmap, so the cached snapshot is rebuilt
+// from the LocalAPI status. Verify that both halves survive: status fields are
+// synthesized into peer nodes and the selected exit peer is enriched with the
+// record the status omits.
+func TestCurrentNetworkMapRebuildsRoutingSnapshot(t *testing.T) {
+	exitKey, routerKey := key.NewNode().Public(), key.NewNode().Public()
+	self := &ipnstate.PeerStatus{
+		InNetworkMap: true,
+		ID:           "self",
+		NodeID:       1,
+		DNSName:      "client.test.ts.net.",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.1")},
+	}
+	status := &ipnstate.Status{
+		BackendState: "Running",
+		Self:         self,
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			exitKey: {
+				ID: "exit", NodeID: 2, DNSName: "exit.test.ts.net.", ExitNode: true,
+				TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.2")},
+			},
+			routerKey: {
+				ID: "router", NodeID: 3, DNSName: "router.test.ts.net.",
+				TailscaleIPs:  []netip.Addr{netip.MustParseAddr("100.64.0.3")},
+				PrimaryRoutes: prefixesView("10.44.0.0/24"),
+				AllowedIPs:    prefixesView("10.44.0.0/24", "100.64.0.3/32"),
+			},
+		},
+	}
+	var hasNetMap atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/localapi/v0/status":
+			if !hasNetMap.Load() {
+				json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "NeedsLogin", Self: &ipnstate.PeerStatus{HostName: "client"}})
+				return
+			}
+			json.NewEncoder(w).Encode(status)
+		case "/localapi/v0/dns-config":
+			json.NewEncoder(w).Encode(&tailcfg.DNSConfig{Routes: map[string][]*dnstype.Resolver{
+				"corp.example": {{Addr: "100.64.0.53"}},
+			}})
+		case "/localapi/v0/peer-by-id":
+			if r.URL.Query().Get("id") != "2" {
+				http.NotFound(w, r)
+				return
+			}
+			json.NewEncoder(w).Encode(&tailcfg.Node{
+				ID: 2, StableID: "exit", Name: "exit.test.ts.net.",
+				Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.2/32")},
+				AllowedIPs: []netip.Prefix{
+					netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0"),
+				},
+				Cap:      26,
+				Hostinfo: (&tailcfg.Hostinfo{Services: []tailcfg.Service{{Proto: tailcfg.PeerAPI4, Port: 1234}}}).View(),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+	lc := &local.Client{OmitAuth: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, api.Listener.Addr().String())
+	}}
+
+	// Without a netmap the snapshot stays nil so cached routes are preserved.
+	if nm, err := currentNetworkMap(context.Background(), lc); err != nil || nm != nil {
+		t.Fatalf("before netmap: %v, %v", nm, err)
+	}
+	hasNetMap.Store(true)
+	nm, err := currentNetworkMap(context.Background(), lc)
+	if err != nil || nm == nil {
+		t.Fatalf("snapshot = %v, %v", nm, err)
+	}
+	if got := nm.SelfNode.StableID(); got != "self" {
+		t.Fatalf("self = %q", got)
+	}
+	if got := nm.GetAddresses().Len(); got != 1 {
+		t.Fatalf("self addresses = %d", got)
+	}
+	var exitPeer, routerPeer tailcfg.NodeView
+	for _, peer := range nm.Peers {
+		switch peer.StableID() {
+		case "exit":
+			exitPeer = peer
+		case "router":
+			routerPeer = peer
+		}
+	}
+	if !exitPeer.Valid() || !routerPeer.Valid() {
+		t.Fatalf("peers = %v", nm.Peers)
+	}
+	// The exit peer must come from peer-by-id: its hostinfo and capability
+	// version decide whether DNS is proxied through the exit node.
+	if exitPeer.Cap() != 26 || !exitPeer.Hostinfo().Valid() {
+		t.Fatalf("exit peer not enriched: cap %d, hostinfo %v", exitPeer.Cap(), exitPeer.Hostinfo().Valid())
+	}
+	if endpoint := exitProxyDNSEndpoint(nm, exitPeer); endpoint != "100.64.0.2:1234" {
+		t.Fatalf("exit DNS endpoint %q", endpoint)
+	}
+	// Exit DNS selects only opted-in resolvers, so the plain resolver is dropped.
+	if domains := dnsRouteDomains(nm, "exit"); len(domains) != 0 {
+		t.Fatalf("exit DNS routes = %q", domains)
+	}
+	// The enriched exit peer's default routes authorize non-private targets.
+	if !selectedExitRoutesIP(nm, &ipn.Prefs{ExitNodeID: "exit"}, netip.MustParseAddr("8.8.8.8")) {
+		t.Fatal("exit default routes missing from the rebuilt snapshot")
+	}
+	if !approvedProxySubnet(nm, netip.MustParseAddr("10.44.0.80")) {
+		t.Fatal("router primary route missing from the rebuilt snapshot")
+	}
+	if got := proxyMagicDNSAddresses(nm, "router"); len(got) != 1 || got[0] != netip.MustParseAddr("100.64.0.3") {
+		t.Fatalf("MagicDNS addresses = %v", got)
+	}
+	// The plain resolver is used once no exit node is selected.
+	if domains := dnsRouteDomains(nm, ""); len(domains) != 1 || domains[0] != "corp.example" {
+		t.Fatalf("routes without exit = %q", domains)
+	}
+}
+
+func prefixesView(prefixes ...string) *views.Slice[netip.Prefix] {
+	out := make([]netip.Prefix, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		out = append(out, netip.MustParsePrefix(prefix))
+	}
+	slice := views.SliceOf(out)
+	return &slice
 }
 
 func startHealthWatcher(t *testing.T, initial ipn.Notify, cachedHealth []string) (chan<- ipn.Notify, net.Conn) {
