@@ -48,3 +48,6 @@ Thumbs.db
 *.mobileprovision
 *.provisionprofile
 AuthKey_*.p8
+
+# local build output for hand-built host binaries
+host/out/
