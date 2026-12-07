@@ -6,9 +6,10 @@ than upstream pins in `host/go.mod`.
 
 - `upstream` = `dantraynor/tailchrome` (never push there; PRs there need an issue first).
 - `origin` = `teodortomas/tailchrome` (this fork, safe to push).
-- Working branch: **`chore/tailscale-1.104.7`** = upstream `main` + the port of the
-  removed IPN-bus netmap API + this documentation.
-- Current pin: `tailscale.com v1.104.7` (newest **stable** release at 2026-12-01), `go 1.27.4`.
+- Working branch: **`chore/tailscale-bump`** = upstream `main` + the port of the
+  removed IPN-bus netmap API + this documentation. The branch name is version-agnostic;
+  the pin inside it moves.
+- Current pin: `tailscale.com v1.106.4` (newest **stable** release at 2026-12-07), `go 1.27.4`.
 
 ## The 60-second version
 
@@ -30,7 +31,7 @@ missing gcc for `-race`).
 ```bash
 cd host && mkdir -p out
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=v0.1.15+ts1.104.7 -X tailscale.com/version.shortStamp=1.104.7 -X tailscale.com/version.longStamp=1.104.7" \
+  -ldflags "-X main.version=v0.1.15+ts1.106.4 -X tailscale.com/version.shortStamp=1.106.4 -X tailscale.com/version.longStamp=1.106.4" \
   -o out/tailscale-browser-ext.exe .
 CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test ./...
 ```

@@ -1,11 +1,13 @@
 # Tailscale bump playbook (fork-local)
 
 Everything learned while bumping Tailchrome's native helper from the pinned
-`tailscale.com v1.103.0-pre.0.20260819151608` to **v1.104.7** on 2026-12-01.
-Facts below were verified with commands shown in this file; re-verify numbers, they drift.
+`tailscale.com v1.103.0-pre.0.20260819151608` to **v1.104.7** (2026-12-01) and then
+**v1.106.4** (2026-12-07). Facts below were verified with commands shown in this file;
+re-verify numbers, they drift.
 
-Branch layout: `chore/tailscale-1.104.7` = `upstream/main` (`d784333`) + port commit +
-this doc. `origin` is the fork, `upstream` is `dantraynor/tailchrome`.
+Branch layout: `chore/tailscale-bump` = `upstream/main` + port commit(s) + this doc.
+The branch name is version-agnostic — the pin inside moves. `origin` is the fork,
+`upstream` is `dantraynor/tailchrome`.
 
 ## 1. Which version to target
 
@@ -16,9 +18,9 @@ gh api repos/tailscale/tailscale/releases --jq '.[] | "\(.tag_name) \(.published
 go list -m -versions tailscale.com | tr ' ' '\n' | tail
 ```
 
-Do not read the Go module version list as "releases": `v1.106.x` are tagged-but-unreleased
-unstable builds and there is no changelog or GitHub release behind them. On 2026-12-01:
-stable = **1.104.7**, unstable = 1.107.38.
+Do not read the Go module version list as "releases": tagged-but-unreleased builds sit
+there too. On 2026-12-01 stable was 1.104.7 / unstable 1.107.38; on 2026-12-07 stable is
+**1.106.4** / unstable 1.107.93.
 
 `go-version-file: host/go.mod` in CI means raising the `go` directive is safe — CI installs
 the toolchain the module asks for.
@@ -154,7 +156,10 @@ harmless: loopback is not filtered and losing inbound UDP only disables direct p
 
 1. Read the stable channel (§1). Never target `-pre`/unreleased tags.
 2. `cd host && go get tailscale.com@vX.Y.Z && go mod tidy && go build ./...`
-3. If it compiles, run tests, build, deploy (§4, §6). Nothing else to do.
+3. If it compiles, run `go vet ./...` **before** trusting it — `go build` never compiles
+   `_test.go` files, so a test-only API break stays invisible until CI (v1.106.4 changed
+   `resolver.Query` to return `*resolver.Response` instead of `[]byte`, and only the tests
+   noticed). Then `go test ./...`, build with the version stamps, deploy (§4, §6).
 4. If symbols are gone, repeat §2: find the removal commit, read the tombstone comments in
    `$(go env GOMODCACHE)/tailscale.com@vX.Y.Z`, port the call sites, keep the JSON protocol
    and the extension frozen, re-run baseline-vs-after tests.
@@ -175,3 +180,15 @@ Kept here on purpose, but a PR is close. Gaps a reviewer would raise:
   their own consumers migrated to `Status()`/`PeerByID()`. Expect a design discussion —
   `docs/CONTRIBUTING.md` asks for an issue **before** a PR.
 - No manual smoke on a real tailnet (login, exit node, subnet routing, split DNS, Taildrop).
+
+## 9. Bump log
+
+| date | target | production code | tests |
+| --- | --- | --- | --- |
+| 2026-12-01 | `tailscale.com v1.104.7` (stable) | port of the removed IPN netmap API in `host/status.go` (initial status + `Status()`/`DNSConfig()`/`PeerByID`, synthesised `*netmap.NetworkMap`) | fake LocalAPI drives `/localapi/v0/status` + `/dns-config`; `tailcfg.DERPMap.Regions` became `map[tailcfg.DERPRegionID]*tailcfg.DERPRegion`; missing test-only modules added via `go mod tidy` |
+| 2026-12-07 | `tailscale.com v1.106.4` (stable) | **none** — the v1.104.7 port carried over unchanged | `resolver.Query` now returns `*resolver.Response` (wire bytes in `Response.Bs`); `dns_forwarder_test.go` adapted |
+
+Both bumps: `go vet` clean, `go test ./...` green, stamped binary answers
+`procRunning` (`proxyAuth.version == 1`) + `pong`, deployed to
+`%LOCALAPPDATA%\Tailscale\BrowserExt\tailscale-browser-ext.exe` (the path the manifests
+name) with a `*.backup.exe` of the previous build kept next to it.
