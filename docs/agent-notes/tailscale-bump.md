@@ -194,6 +194,20 @@ Kept here on purpose, but a PR is close. Gaps a reviewer would raise:
 | 2026-12-01 | `tailscale.com v1.104.7` (stable) | port of the removed IPN netmap API in `host/status.go` (initial status + `Status()`/`DNSConfig()`/`PeerByID`, synthesised `*netmap.NetworkMap`) | fake LocalAPI drives `/localapi/v0/status` + `/dns-config`; `tailcfg.DERPMap.Regions` became `map[tailcfg.DERPRegionID]*tailcfg.DERPRegion`; missing test-only modules added via `go mod tidy` |
 | 2026-12-07 | `tailscale.com v1.106.4` (stable) | **none** — the v1.104.7 port carried over unchanged | `resolver.Query` now returns `*resolver.Response` (wire bytes in `Response.Bs`); `dns_forwarder_test.go` adapted |
 | 2026-12-15 | `tailscale.com v1.106.6` (stable) | **none** — branch rebased onto `upstream/main`, which had migrated itself in PR #213 (v1.106.5); the fork's own port commits were dropped | none |
+| 2026-12-17 | helper code rebased to upstream `v0.2.1` (`e757948`, go 1.27.5) + `tailscale.com v1.106.6` | store extension auto-updated 0.1.15 -> 0.2.1 at 07:08; the v0.1.16-prep helper broke exit-node routing with it (symptom: subnet-router LAN traffic fine, no internet, no DNS reaching the exit node). Rebase onto the matching upstream release fixes it — no manual edits | none |
+
+**Lesson (2026-12-17): the extension updates itself, the helper does not.** A helper built from
+older `main` than the store extension's version is a real failure mode, not just a version
+notice: exit-node routing died with extension 0.2.1 + v0.1.16-prep helper. Check the installed
+extension version directory before debugging anything else:
+
+```bash
+ls "$LOCALAPPDATA/Microsoft/Edge/User Data/Default/Extensions/bhfeceecialgilpedkoflminjgcjljll/"
+# Chrome: .../Google/Chrome/User Data/Default/Extensions/<same id>/
+```
+
+If it is newer than the branch's code, `git rebase` the branch onto that upstream tag, rebuild,
+deploy (§6), then bump the pin on top.
 
 Bumps before 2026-12-15: `go vet` clean, `go test ./...` green, stamped binary answers
 `procRunning` (`proxyAuth.version == 1`) + `pong`, deployed to

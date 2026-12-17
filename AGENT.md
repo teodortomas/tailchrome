@@ -9,7 +9,15 @@ than upstream pins in `host/go.mod`.
 - Working branch: **`chore/tailscale-bump`** = upstream `main` + the current
   `tailscale.com` pin bump + this documentation. The branch name is version-agnostic;
   the pin inside it moves.
-- Current pin: `tailscale.com v1.106.6` (newest **stable** release at 2026-12-15), `go 1.27.4`.
+- Current pin: `tailscale.com v1.106.6` (newest **stable** release at 2026-12-15), `go 1.27.5`,
+  helper code from upstream `v0.2.1` (`e757948`).
+- **Keep the helper in step with the store extension.** The browser updates the extension on its
+  own: on 2026-12-17 Edge jumped 0.1.15 -> 0.2.1 while the helper was still built from the
+  v0.1.16-prep code, and exit-node routing silently died (LAN via subnet router worked, internet
+  did not). Before any bump check
+  `%LOCALAPPDATA%\Microsoft\Edge\User Data\Default\Extensions\bhfeceecialgilpedkoflminjgcjljll\`
+  (and the Chrome/other Chromium equivalents) — if the installed version is newer than the
+  branch's code base, rebase onto the matching upstream tag first.
 - **Upstream now maintains this migration itself**: PR #213 (`v1.106.5`, 2026-12-11) removed
   the obsolete netmap API usage upstream. The port this fork originally carried (v1.104.7,
   2026-12-01) is retired — the branch sits on `upstream/main` and only bumps the pin.
